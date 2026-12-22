@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Racvest call test</title>
+<meta http-equiv="Cache-Control" content="no-store">
+<script src="https://cdn.jsdelivr.net/npm/livekit-client@2/dist/livekit-client.umd.min.js"></script>
+<style>
+  body { font: 14px -apple-system, system-ui, sans-serif; max-width: 720px; margin: 24px auto; padding: 0 16px; color: #111; }
+  h1 { font-size: 18px; margin: 0 0 12px; }
+  label { display: block; margin: 8px 0 2px; font-weight: 600; }
+  input { width: 100%; box-sizing: border-box; padding: 6px 8px; font: inherit; }
+  .row { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+  button { padding: 8px 14px; font: inherit; cursor: pointer; border: 1px solid #999; border-radius: 6px; background: #fff; }
+  button:disabled { opacity: .4; cursor: default; }
+  .go { background: #1a7f37; color: #fff; border-color: #1a7f37; }
+  .stop { background: #cf222e; color: #fff; border-color: #cf222e; }
+  #status { margin-top: 16px; padding: 10px; border-radius: 6px; background: #f2f2f2; font-weight: 600; }
+  #status.ringing { background: #fff3cd; }
+  #status.live { background: #d1f7d6; }
+  #log { margin-top: 12px; height: 280px; overflow: auto; background: #111; color: #ddd; padding: 8px; font: 12px ui-monospace, monospace; white-space: pre-wrap; border-radius: 6px; }
+</style>
+</head>
+<body>
+<h1>Racvest call test</h1>
+
+<label>Name for this window</label>
+<input id="name" placeholder="sender or courier">
+<label>Access token</label>
+<input id="token" placeholder="paste this person's access token">
+<label>Delivery id (only needed to start a call)</label>
+<input id="delivery">
+<label>Realtime socket URL</label>
+<input id="ws" placeholder="wss://<realtime host>/ws?v=1">
+
+<div class="row">
+  <button id="connect">Connect</button>
+  <button id="call" class="go" disabled>Call</button>
+  <button id="accept" class="go" disabled>Accept</button>
+  <button id="decline" class="stop" disabled>Decline</button>
+  <button id="hangup" class="stop" disabled>Hang up</button>
+</div>
+
+<div id="status">Not connected</div>
+<div id="log"></div>
+
+<script>
+const API = "https://api.racvest.xyz";
+const $ = id => document.getElementById(id);
+const fields = ["name", "token", "delivery", "ws"];
+fields.forEach(f => {
+  $(f).value = sessionStorage.getItem(f) || localStorage.getItem("shared_" + f) || (f === "ws" ? "wss://realtime.racvest.xyz/ws?v=1" : "");
+  $(f).addEventListener("input", () => {
+    sessionStorage.setItem(f, $(f).value);
+    if (f === "ws" || f === "delivery") localStorage.setItem("shared_" + f, $(f).value);
+  });
+});
+
+let socket, pingTimer, room, callId = null, phase = "idle";
+
+function log(text) {
+  const line = new Date().toLocaleTimeString() + "  " + text + "\n";
+  $("log").textContent += line;
+  $("log").scrollTop = $("log").scrollHeight;
+}
+
+function setPhase(next, text) {
+  phase = next;
+  $("status").textContent = text;
+  $("status").className = next === "incoming" || next === "calling" ? "ringing" : next === "live" ? "live" : "";
+  const connected = socket && socket.readyState === WebSocket.OPEN;
+  $("call").disabled = !connected || next !== "idle";
+  $("accept").disabled = next !== "incoming";
+  $("decline").disabled = next !== "incoming";
+  $("hangup").disabled = !(next === "calling" || next === "live");
+}
+
+async function api(method, path, body) {
+  const res = await fetch(API + path, {
+    method,
+    headers: { "Authorization": "Bearer " + $("token").value.trim(), "Content-Type": "application/json" },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  let data = text;
+  try { data = text ? JSON.parse(text) : null; } catch (e) {}
+  log(`${method} ${path} -> ${res.status}${res.ok ? "" : " " + (data && data.message ? data.message : text)}`);
+  return { ok: res.ok, status: res.status, data };
+}
+
+function signal(type, reason) {
+  return api("POST", "/calls/signal", { type, callId, reason });
+}
+
+$("connect").onclick = () => {
+  if (socket) socket.close();
+  socket = new WebSocket($("ws").value.trim());
+  socket.onopen = () => socket.send(JSON.stringify({
+    t: "auth",
+    d: { token: $("token").value.trim(), deviceId: "web-test-" + ($("name").value || "x") },
+  }));
+  socket.onmessage = event => {
+    const frame = JSON.parse(event.data);
+    if (frame.t === "auth.ok") {
+      log("socket connected");
+      pingTimer = setInterval(() => socket.send(JSON.stringify({ t: "ping" })), 15000);
+      setPhase("idle", "Connected, ready");
+      return;
+    }
+    if (frame.t === "err") log("socket error " + JSON.stringify(frame.d));
+    if (frame.t !== "push") return;
+    if (frame.eid) socket.send(JSON.stringify({ t: "ack", eid: frame.eid }));
+    const d = frame.d || {};
+    if (d.channel !== "/user/queue/call") return;
+    onCallEvent(d.data || {});
+  };
+  socket.onclose = event => {
+    clearInterval(pingTimer);
+    log("socket closed " + event.code + (event.reason ? " " + event.reason : ""));
+    setPhase("idle", "Not connected");
+  };
+};
+
+function onCallEvent(event) {
+  const p = event.payload || {};
+  log(`got ${event.type}  callId=${p.callId}${p.reason ? "  reason=" + p.reason : ""}`);
+  if (p.callId && callId && p.callId !== callId && event.type !== "INVITE") return;
+  switch (event.type) {
+    case "INVITE":
+      callId = p.callId;
+      setPhase("incoming", "Incoming call…");
+      break;
+    case "ACCEPT":
+      setPhase("live", "Accepted, joining audio…");
+      joinRoom(p.livekitUrl, p.livekitToken);
+      break;
+    case "REJECT":
+    case "CANCEL":
+    case "END":
+    case "MISSED":
+      endLocally(event.type === "MISSED" ? "Missed call" : "Call ended (" + event.type + ")");
+      break;
+  }
+}
+
+$("call").onclick = async () => {
+  const res = await api("POST", `/calls/${$("delivery").value.trim()}/invite`);
+  if (!res.ok) return;
+  callId = res.data.callId;
+  setPhase("calling", "Calling…");
+};
+
+$("accept").onclick = async () => {
+  $("accept").disabled = true;
+  const res = await signal("ACCEPT");
+  if (!res.ok) setPhase("incoming", "Accept failed, see log");
+};
+
+$("decline").onclick = async () => {
+  await signal("REJECT", "declined");
+  endLocally("You declined");
+};
+
+$("hangup").onclick = async () => {
+  await signal(phase === "calling" ? "CANCEL" : "END", "hangup");
+  endLocally("You hung up");
+};
+
+async function joinRoom(url, token) {
+  try {
+    log("livekitUrl from backend: " + JSON.stringify(url));
+    if (!url || !url.startsWith("wss://")) {
+      log("No LiveKit address from the backend: add LIVEKIT_WS_URL, LIVEKIT_API_KEY and LIVEKIT_API_SECRET to realtime-service");
+      return;
+    }
+    room = new LivekitClient.Room();
+    room.on(LivekitClient.RoomEvent.TrackSubscribed, track => {
+      if (track.kind === "audio") document.body.appendChild(track.attach());
+    });
+    room.on(LivekitClient.RoomEvent.ParticipantConnected, p => log("other person joined LiveKit: " + p.identity));
+    room.on(LivekitClient.RoomEvent.ParticipantDisconnected, p => log("other person left LiveKit: " + p.identity));
+    room.on(LivekitClient.RoomEvent.Disconnected, () => log("left LiveKit"));
+    await room.connect(url, token);
+    await room.localParticipant.setMicrophoneEnabled(true);
+    log("joined LiveKit, mic on");
+    setPhase("live", "On call 🎙");
+  } catch (e) {
+    log("LiveKit join failed: " + e.message);
+  }
+}
+
+function endLocally(text) {
+  if (room) { room.disconnect(); room = null; }
+  document.querySelectorAll("audio").forEach(a => a.remove());
+  callId = null;
+  setPhase("idle", text);
+}
+
+window.addEventListener("beforeunload", () => { if (room) room.disconnect(); });
+setPhase("idle", "Not connected");
+</script>
+</body>
+</html>
